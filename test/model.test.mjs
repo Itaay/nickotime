@@ -52,9 +52,58 @@ assert.equal(m3.repeat, null);
 // random daily phase: not "repeats"
 const m4 = M.lightModel({ id: 'a', events: [0, 1, 2, 3].flatMap(d => tapsC(sync(d) + d * 37e3, 2)) });
 assert.notEqual(m4.repeat, true);
-// yesterday at the same clock time beats a visit 2.5 h earlier today
+// yesterday at the same clock time outweighs an off-plan visit 2.5 h earlier today
 const m5 = M.lightModel({ id: 'a', events: [...tapsC(sync(0), 2), ...tapsC(sync(1) - 2.5 * M.H, 2)] });
-assert.ok(Math.abs(M.pick(m5, sync(1)).anchor - sync(0)) < 3 * C2 * 1000);
+const s5 = M.stateAt(m5, sync(1) + 5e3);
+assert.ok(s5.green && Math.abs(s5.left - 25) < 2, JSON.stringify(s5));
+
+// ---- aggregated fit: noisy taps, many visits ----
+let seed = 7;
+const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647 * 2 - 1; // -1..1
+// light with true cycle Ct, green Gt, green starting at s0 (+ k*Ct); taps with +-sd s error
+const visit = (Ct, Gt, s0, from, cycles, sd) => {
+  const k0 = Math.ceil((from - s0) / 1000 / Ct), ev = [];
+  for (let k = k0; k < k0 + cycles; k++) {
+    ev.push({ t: s0 + (k * Ct + sd * rnd()) * 1000, e: 'G' }, { t: s0 + (k * Ct + Gt + sd * rnd()) * 1000, e: 'R' });
+  }
+  return ev;
+};
+// phase error (s) of the forecast at t against the truth
+const err = (m, t, Ct, s0) => {
+  const st = M.stateAt(m, t), ph = st.green ? st.Gd - st.left : st.C - st.left, tr = (((t - s0) / 1000) % Ct + Ct) % Ct;
+  const d = Math.abs(ph - tr) % Ct;
+  return Math.min(d, Ct - d);
+};
+const hr = h => T0 + h * M.H;
+// 1. a cycle that isn't a whole second, three short visits: one visit + rounded cycle would be ~30 s off 2 h later
+{
+  const s0 = hr(0), ev = [...visit(89.6, 25, s0, hr(0), 3, 1), ...visit(89.6, 25, s0, hr(2), 3, 1), ...visit(89.6, 25, s0, hr(4), 3, 1)];
+  const m6 = M.lightModel({ id: 'a', events: ev });
+  const e6 = err(m6, hr(6), 89.6, s0);
+  assert.ok(e6 < 2.5, 'non-integer cycle 2 h later: off by ' + e6);
+}
+// 2. clock-synced light, one quick visit a day with sloppy taps (+-1.5 s): averaging beats any single visit
+{
+  const Ct = 100, at = d => T0 + d * 24 * M.H; // synced: green at midnight + k*100 s every day
+  const ev = [0, 1, 2, 5, 6].flatMap(d => visit(Ct, 30, at(d), at(d) + (5 + 3 * d) * 60e3, 2, 1.5));
+  const m7 = M.lightModel({ id: 'a', events: ev });
+  const t7 = at(7) + 10 * 60e3;
+  const e7 = err(m7, t7, Ct, at(7)), st7 = M.stateAt(m7, t7);
+  assert.ok(e7 < 1, 'five sloppy days: off by ' + e7);
+  assert.ok(st7.conf === 'med' && st7.sd < 4, JSON.stringify(st7)); // no visit today: never "sure"
+  // 3. today it runs 40 s later (another plan): one live tap overrides the history
+  const live = { t: at(7) + 30 * 60e3 + 40e3 + 300e3, e: 'G' }; // a green start in the shifted timing
+  const m8 = M.lightModel({ id: 'a', events: [...ev, live] });
+  const e8 = err(m8, at(7) + 32 * 60e3, Ct, at(7) + 40e3);
+  assert.ok(e8 < 2, 'live tap should win: off by ' + e8);
+  // 4. a mis-tap 20 s off doesn't throw the fit
+  const bad = [...ev, { t: at(6) + 7 * 60e3 + 20e3, e: 'G' }];
+  assert.ok(err(M.lightModel({ id: 'a', events: bad }), t7, Ct, at(7)) < 1.5);
+}
+// gears: around the median of your samples
+const gs = M.gears([1.2, 1.4, 1.5, 1.3, 9].map(v => ({ v })), 'walk', 1.39);
+assert.ok(Math.abs(gs.find(g => g.k === 'normal').s - 1.4) < 1e-9 && M.gearOf(gs, 1.75) === 'brisk');
+assert.equal(M.gears([], 'walk', 1.39)[1].s, 1.39);
 
 // button light: delay from press
 const b = M.lightModel({ id: 'b', kind: 'button', events: [{ t: 0, e: 'P' }, { t: 25e3, e: 'G' }, { t: 600e3, e: 'P' }, { t: 635e3, e: 'G' }] });

@@ -9,7 +9,7 @@ const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(
 const now = () => Date.now();
 const main = $('#main');
 
-const DEFAULT = () => ({ v: 1, settings: { lang: null, mode: 'walk', walk: 5, bike: 16, minLeft: 3 }, lights: [], places: [], routes: [], ui: {} });
+const DEFAULT = () => ({ v: 1, settings: { lang: null, mode: 'walk', walk: 5, bike: 16, minLeft: 3 }, lights: [], places: [], routes: [], speeds: { walk: [], bike: [] }, ui: {} });
 let state, photos = {};
 
 // ---------- persistence ----------
@@ -36,6 +36,7 @@ const hms = t => new Date(t).toLocaleTimeString(loc(), { hour: '2-digit', minute
 const hm = t => new Date(t).toLocaleTimeString(loc(), { hour: '2-digit', minute: '2-digit', hour12: false });
 const dur = ms => { const s = Math.max(0, Math.round(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
 const kmh = mps => (mps * 3.6).toFixed(1);
+const secs = c => (Number.isInteger(c) ? c : c.toFixed(1)) + T('s');
 const meters = m => m < 1000 ? `${Math.round(m / 10) * 10} ${T('m')}` : `${(m / 1000).toFixed(1)} ${T('km')}`;
 function ago(t) {
   const rtf = new Intl.RelativeTimeFormat(loc(), { numeric: 'auto' }), s = (t - now()) / 1000;
@@ -46,11 +47,24 @@ function ago(t) {
 }
 const dateTime = t => new Date(t).toLocaleString(loc(), { weekday: 'short', day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 
+const modeOf = () => state.settings.mode === 'bike' ? 'bike' : 'walk';
+const speedGears = (mode = modeOf()) => M.gears(state.speeds?.[mode], mode, state.settings[mode] / 3.6);
 function speedOpts() {
-  const s = state.settings, bike = s.mode === 'bike';
-  const n = bike ? s.bike : s.walk, band = bike ? 6 : 1.5; // only suggest paces near your usual one
-  return { normal: n / 3.6, min: Math.max(bike ? 6 : 2.5, n - band) / 3.6, max: (n + band) / 3.6, step: (bike ? 0.5 : 0.25) / 3.6, minLeft: s.minLeft };
+  const gs = speedGears(), g = Object.fromEntries(gs.map(x => [x.k, x.s]));
+  // hurrying is worth it for a real gain; running only for a big one
+  return { normal: g.normal, min: g.chill * 0.9, max: g.run, ups: [[g.brisk, 10e3], [g.run, 30e3]], gears: gs, minLeft: state.settings.minLeft };
 }
+// one sample per minute of GPS movement, or per stretch timed from crossing to "I'm at the light"
+const SPEED_OK = { walk: [0.5, 4.5], bike: [1.5, 14] }; // m/s
+function addSpeed(v) {
+  const mode = modeOf(), [lo, hi] = SPEED_OK[mode];
+  if (!(v >= lo && v <= hi)) return;
+  const sm = ((state.speeds ||= { walk: [], bike: [] })[mode] ||= []);
+  sm.push({ t: now(), v: +v.toFixed(3) });
+  sm.splice(0, sm.length - 60);
+  save();
+}
+let spdBuf = [];
 
 // ---------- GPS (treated as untrustworthy: jamming/spoofing is common) ----------
 const gps = { fix: null, ok: false, watch: null };
@@ -129,7 +143,7 @@ function updRing(el) {
   const st = M.stateAt(model(l), now());
   const c = st.known ? (st.green ? 'g' : 'r') : 'u';
   const frac = st.known ? Math.max(0, Math.min(1, st.left / st.total)) : 0;
-  const txt = !st.known ? (l.kind === 'button' ? '⏻' : '?') : st.conf === 'low' ? '~' : (st.conf === 'med' ? '~' : '') + Math.ceil(st.left);
+  const txt = !st.known ? (l.kind === 'button' ? '⏻' : '?') : (st.conf === 'high' ? '' : '~') + Math.ceil(st.left);
   el.dataset.s = c;
   el.dataset.conf = st.conf || '';
   el.innerHTML = `<svg viewBox="0 0 100 100"><circle class="trk" cx="50" cy="50" r="44"/>${st.known
@@ -138,7 +152,7 @@ function updRing(el) {
 
 function lightSummary(l) {
   const m = model(l), st = M.stateAt(m, now());
-  if (st.known) return `${T('cycle')} ${st.C}${T('s')} · ${T('greenFor')} ${Math.round(st.Gd)}${T('s')} · ${T('conf_' + st.conf)}`;
+  if (st.known) return `${T('cycle')} ${secs(st.C)} · ${T('greenFor')} ${Math.round(st.Gd)}${T('s')} · ${T('accuracy', Math.max(1, Math.round(st.sd)))}`;
   if (l.kind === 'button' && m.delay != null) return T('btnDelay', Math.round(m.delay));
   return (l.events || []).length ? T('needMore') : T('notMeasured');
 }
@@ -206,6 +220,7 @@ document.addEventListener('change', e => {
 
 acts.nav = (...p) => { p.pop(); nav('#/' + p.join('/')); };
 acts.back = (fallback) => back('#/' + fallback);
+acts.resetspeeds = mode => { state.speeds[mode] = []; save(); render(); };
 acts.mode = m => { state.settings.mode = m; commit(); render(); };
 acts.lang = l => { state.settings.lang = l; setLang(l); commit(); applyStatic(); render(); };
 
@@ -346,7 +361,7 @@ acts.start = key => {
   const opts = pairRoutes(pair).map(r => ({ r, legs: M.routeLegs(r, by) })).filter(x => x.legs);
   if (!opts.length) return;
   const best = opts.reduce((a, b) => M.simulate(a.legs, now(), sp.normal, ms, sp.minLeft).eta <= M.simulate(b.legs, now(), sp.normal, ms, sp.minLeft).eta ? a : b);
-  state.ui.run = { pair, route: best.r.id, leg: 0, d: best.legs[0].dist, t: now(), at: false, started: now() };
+  state.ui.run = { pair, route: best.r.id, leg: 0, d: best.legs[0].dist, t: now(), at: false, started: now(), legT: now() };
   save();
   nav('#/run');
 };
@@ -411,7 +426,8 @@ views.run = {
     if (!run?.pair) return;
     geo = buildGeo(run.pair);
     if (!geo.length) return;
-    if (now() - run.t > 10 * 60e3) { run.t = now(); toast(T('runStale')); } // don't fast-forward through lights after a break
+    if (now() - run.t > 10 * 60e3) { run.t = now(); run.legT = null; toast(T('runStale')); } // don't fast-forward through lights after a break
+    spdBuf = [];
     lastRib = 0;
     runMap = L.map('runmap', { zoomControl: false });
     addTiles(runMap);
@@ -439,7 +455,12 @@ views.run = {
     let g = curGeo();
     // 1. where am I: trusted GPS snaps to the nearest route point; otherwise assume the advice is followed
     const n = good && nearestOnRoutes(gps.fix, 50);
-    if (n) { g = n.g; const s = g.S[n.k]; Object.assign(run, { route: g.r.id, leg: s.leg, d: s.d, t, at: s.d < 8 }); }
+    if (n) {
+      g = n.g; const s = g.S[n.k];
+      if (s.leg !== run.leg) run.legT = null;
+      Object.assign(run, { route: g.r.id, leg: s.leg, d: s.d, t, at: s.d < 8 });
+      if (gps.fix.speed > 0.5) { spdBuf.push(gps.fix.speed); if (spdBuf.length >= 120) { addSpeed(M.median(spdBuf)); spdBuf = []; } } // ~1 min moving
+    }
     else {
       const dt = Math.max(0, (t - (run.t || t)) / 1000);
       run.t = t;
@@ -523,7 +544,7 @@ views.run = {
     const you = n && gps.fix.speed != null ? ` · ${T('yourSpeed', kmh(gps.fix.speed))}` : '';
     adv.innerHTML = `
       <div class="advrow"><div class="pace ${mood}">${kmh(p.rec.s)} <small>${T('kmh')}</small></div>
-      <div><div class="label">${T('mood_' + mood)}</div>
+      <div><div class="label">${T('gear_' + modeOf() + '_' + M.gearOf(sp.gears, p.rec.s))} · ${T('mood_' + mood)}</div>
       <div class="sub">${p.rec.wait0 < 1500 ? T('arriveGreen') : T('waitThere', dur(p.rec.wait0))}${you}</div>
       ${mood === 'hurry' ? `<div class="sub warn">${T('normalLoses', kmh(sp.normal), dur(p.gain))}</div>` : ''}</div></div>`;
   },
@@ -532,7 +553,14 @@ acts.report = e => {
   const g = curGeo(), lid = g?.legs[state.ui.run.leg]?.light;
   if (lid) addEvent(lid, e);
 };
-acts.at = () => { Object.assign(state.ui.run, { d: 0, at: true, t: now() }); saveRun(true); tick(); };
+acts.at = () => {
+  const run = state.ui.run, leg = curGeo()?.legs[run.leg];
+  // a timed stretch: from crossing the last light (or leaving) to arriving here
+  if (run.legT && leg?.dist > 60) addSpeed(leg.dist / ((now() - run.legT) / 1000));
+  Object.assign(run, { d: 0, at: true, t: now(), legT: null });
+  saveRun(true);
+  tick();
+};
 acts.advance = () => {
   const run = state.ui.run, g = curGeo();
   if (!g) return nav('#/go');
@@ -542,7 +570,7 @@ acts.advance = () => {
     save();
     return nav('#/go');
   }
-  Object.assign(run, { leg: run.leg + 1, d: g.legs[run.leg + 1].dist, at: false, t: now() });
+  Object.assign(run, { leg: run.leg + 1, d: g.legs[run.leg + 1].dist, at: false, t: now(), legT: now() });
   saveRun(true);
   tick();
 };
@@ -727,7 +755,7 @@ views.light = {
   html(id) {
     const l = light(id);
     if (!l) return `<p>${T('notFound')}</p>`;
-    const m = model(l);
+    const m = model(l), f = M.stateAt(m, now()), C = f.known ? f.C : m.C, Gd = f.known ? f.Gd : m.Gd;
     const repeat = m.repeat === true ? T('repeatYes') : m.repeat === false ? T('repeatNo') : T('repeatUnknown');
     const sess = [...m.sessions].reverse();
     return `
@@ -738,10 +766,10 @@ views.light = {
         <div class="sub" data-sum="${l.id}">${lightSummary(l)}</div>
         <button class="btn primary big" data-act="nav:measure:${l.id}">${T('measure')}</button>
       </section>
-      ${m.C ? `<section class="card stats">
-        <div><b>${m.C}${T('s')}</b><span>${T('cycle')}</span></div>
-        <div><b>${m.Gd != null ? Math.round(m.Gd) + T('s') : '–'}</b><span>${T('greenFor')}</span></div>
-        <div><b>${m.Gd != null ? Math.round(m.C - m.Gd) + T('s') : '–'}</b><span>${T('redFor')}</span></div>
+      ${C ? `<section class="card stats">
+        <div><b>${secs(C)}</b><span>${T('cycle')}</span></div>
+        <div><b>${Gd != null ? Math.round(Gd) + T('s') : '–'}</b><span>${T('greenFor')}</span></div>
+        <div><b>${Gd != null ? Math.round(C - Gd) + T('s') : '–'}</b><span>${T('redFor')}</span></div>
         <p class="muted small full">${repeat}</p></section>` : ''}
       ${l.kind === 'button' ? `<section class="card"><h3>${T('btnTitle')}</h3><p class="muted small">${m.delay != null ? T('btnStats', Math.round(m.delay), Math.round(m.delayMax), m.nDelays) : T('btnHow')}</p></section>` : ''}
       ${l.photos.length ? `<section class="photos">${l.photos.map(p => `<img src="${photos[p] || ''}" alt="" data-act="photo:${l.id}:${p}">`).join('')}</section>` : ''}
@@ -1070,6 +1098,9 @@ views.settings = {
         <label class="field"><span>${T('walkSpeed')}</span><input type="number" inputmode="decimal" min="2" max="9" step="0.1" data-bind="settings::walk" value="${s.walk}"></label>
         <label class="field"><span>${T('bikeSpeed')}</span><input type="number" inputmode="decimal" min="6" max="35" step="0.5" data-bind="settings::bike" value="${s.bike}"></label>
       </div>
+      ${['walk', 'bike'].map(mode => { const n = state.speeds?.[mode]?.length || 0; return `<p class="muted small">${n >= 3
+        ? `${T('learned_' + mode, n)} ${speedGears(mode).map(g => `${T('gear_' + mode + '_' + g.k)} ${kmh(g.s)}`).join(' · ')} <button class="link small" data-act="resetspeeds:${mode}">${T('resetLearned')}</button>`
+        : T('learnSoon_' + mode)}</p>`; }).join('')}
       <label class="field"><span>${T('minLeft')}</span><input type="number" inputmode="numeric" min="0" max="20" step="1" data-bind="settings::minLeft" value="${s.minLeft}">
         <small class="muted">${T('minLeftHelp')}</small></label>
       <section class="card"><h3>${T('data')}</h3><p class="muted small">${T('dataHelp')}</p>
