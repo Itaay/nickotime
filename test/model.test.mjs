@@ -100,6 +100,31 @@ const hr = h => T0 + h * M.H;
   const bad = [...ev, { t: at(6) + 7 * 60e3 + 20e3, e: 'G' }];
   assert.ok(err(M.lightModel({ id: 'a', events: bad }), t7, Ct, at(7)) < 1.5);
 }
+// 5. free-running controller: cycle 89.6 s never restarts, so each day starts 25.6 s "later" by the clock
+{
+  const s0 = T0 - 3 * M.H, at = d => T0 + d * 24 * M.H;
+  const ev = [0, 1, 2, 3, 5].flatMap(d => visit(89.6, 25, s0, at(d) + (10 + 10 * rnd()) * 60e3, 2, 1));
+  const m9 = M.lightModel({ id: 'a', events: ev }), t9 = at(7) + 20 * 60e3;
+  const e9 = err(m9, t9, 89.6, s0);
+  assert.ok(e9 < 2, 'free-running, 2 days later: off by ' + e9 + ' ' + JSON.stringify(M.stateAt(m9, t9)));
+}
+// 6. clock-synced but the controller clock gains 3 s a day
+{
+  const at = d => T0 + d * 24 * M.H, s0 = d => at(d) + 3e3 * d;
+  const ev = [0, 1, 2, 4, 5].flatMap(d => visit(100, 30, s0(d), at(d) + (10 + 10 * rnd()) * 60e3, 2, 1));
+  const m10 = M.lightModel({ id: 'a', events: ev });
+  const e10 = err(m10, at(8) + 10 * 60e3, 100, s0(8));
+  assert.ok(e10 < 2, 'slow clock drift, 3 days later: off by ' + e10);
+}
+// 7. only single taps, never a pair: cycle and green time still come out
+{
+  const s0 = T0, ev = [];
+  for (const k of [0, 13, 29, 47, 66]) ev.push({ t: s0 + (k * 90 + rnd()) * 1000, e: 'G' });
+  for (const k of [5, 22, 51]) ev.push({ t: s0 + (k * 90 + 22 + rnd()) * 1000, e: 'R' });
+  const m11 = M.lightModel({ id: 'a', events: ev });
+  assert.ok(m11.C === 90 && Math.abs(m11.Gd - 22) < 1.5, `singles: C ${m11.C} Gd ${m11.Gd}`);
+  assert.ok(err(m11, s0 + 70 * 90e3 + 10e3, 90, s0) < 2);
+}
 // gears: around the median of your samples
 const gs = M.gears([1.2, 1.4, 1.5, 1.3, 9].map(v => ({ v })), 'walk', 1.39);
 assert.ok(Math.abs(gs.find(g => g.k === 'normal').s - 1.4) < 1e-9 && M.gearOf(gs, 1.75) === 'brisk');
@@ -127,6 +152,9 @@ assert.equal(M.pace(70, legs, tGreen, models, so).mood, 'keep');
 const tMiss = T0 + (5 * C + G + 2) * 1000 - 50e3;
 const ph = M.pace(70, legs, tMiss, models, so);
 assert.ok(ph.mood === 'hurry' && ph.gain > 60e3, JSON.stringify(ph));
+// a long walk: going faster arrives sooner anyway; that alone is no reason to hurry
+const tLong = T0 + (20 * C + 8 - 1500 / 1.4) * 1000; // normal pace gets there 8 s into a green
+assert.equal(M.pace(1500, legs, tLong, models, so).mood, 'keep');
 // ...but not on a stale forecast
 const stale = M.lightModel({ id: 'a', events: taps(T0 - 5 * M.H, 3) });
 assert.notEqual(M.pace(70, legs, tMiss, { a: stale }, so).mood, 'hurry');

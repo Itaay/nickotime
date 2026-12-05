@@ -51,8 +51,8 @@ const modeOf = () => state.settings.mode === 'bike' ? 'bike' : 'walk';
 const speedGears = (mode = modeOf()) => M.gears(state.speeds?.[mode], mode, state.settings[mode] / 3.6);
 function speedOpts() {
   const gs = speedGears(), g = Object.fromEntries(gs.map(x => [x.k, x.s]));
-  // hurrying is worth it for a real gain; running only for a big one
-  return { normal: g.normal, min: g.chill * 0.9, max: g.run, ups: [[g.brisk, 10e3], [g.run, 30e3]], gears: gs, minLeft: state.settings.minLeft };
+  // hurrying is worth it when it saves real waiting; jogging only for a lot of it, and not for long
+  return { normal: g.normal, min: g.chill * 0.9, max: g.run, ups: [[g.brisk, 10e3], [g.run, 30e3, 500]], gears: gs, minLeft: state.settings.minLeft };
 }
 // one sample per minute of GPS movement, or per stretch timed from crossing to "I'm at the light"
 const SPEED_OK = { walk: [0.5, 4.5], bike: [1.5, 14] }; // m/s
@@ -395,7 +395,7 @@ function nearestOnRoutes(p, maxM) {
 }
 function setPos(g, k) {
   const s = g.S[k];
-  Object.assign(state.ui.run, { route: g.r.id, leg: s.leg, d: s.d, t: now(), at: s.d < 5 });
+  Object.assign(state.ui.run, { route: g.r.id, leg: s.leg, d: s.d, t: now(), at: s.d < 5, legT: null, atT: null });
   saveRun(true);
 }
 function stopRunMap() { if (runMap) { runMap.remove(); runMap = null; geo = null; youDot = null; } }
@@ -465,6 +465,13 @@ views.run = {
       const dt = Math.max(0, (t - (run.t || t)) / 1000);
       run.t = t;
       if (!run.at) { run.d -= (lastRec ?? sp.normal) * dt; if (run.d <= 0) { run.d = 0; run.at = true; } }
+      // no GPS and no time to tap "Crossed": once the green you'd catch has been on a while, assume you crossed
+      const lg = g.legs[run.leg];
+      if (run.at && lg.light && run.leg < g.legs.length - 1) {
+        run.atT ??= t;
+        const c = M.crossAt(ms[lg.light], run.atT, sp.minLeft);
+        if (t > (c.known ? c.t : run.atT + 90e3) + 10e3) Object.assign(run, { leg: run.leg + 1, d: g.legs[run.leg + 1].dist, at: false, legT: null, atT: null });
+      }
     }
     saveRun();
     const leg = g.legs[run.leg];
@@ -557,7 +564,7 @@ acts.at = () => {
   const run = state.ui.run, leg = curGeo()?.legs[run.leg];
   // a timed stretch: from crossing the last light (or leaving) to arriving here
   if (run.legT && leg?.dist > 60) addSpeed(leg.dist / ((now() - run.legT) / 1000));
-  Object.assign(run, { d: 0, at: true, t: now(), legT: null });
+  Object.assign(run, { d: 0, at: true, t: now(), legT: null, atT: now() });
   saveRun(true);
   tick();
 };
@@ -570,7 +577,7 @@ acts.advance = () => {
     save();
     return nav('#/go');
   }
-  Object.assign(run, { leg: run.leg + 1, d: g.legs[run.leg + 1].dist, at: false, t: now(), legT: now() });
+  Object.assign(run, { leg: run.leg + 1, d: g.legs[run.leg + 1].dist, at: false, t: now(), legT: now(), atT: null });
   saveRun(true);
   tick();
 };
@@ -756,7 +763,7 @@ views.light = {
     const l = light(id);
     if (!l) return `<p>${T('notFound')}</p>`;
     const m = model(l), f = M.stateAt(m, now()), C = f.known ? f.C : m.C, Gd = f.known ? f.Gd : m.Gd;
-    const repeat = m.repeat === true ? T('repeatYes') : m.repeat === false ? T('repeatNo') : T('repeatUnknown');
+    const repeat = f.drift ? T('driftYes', Math.abs(f.drift).toFixed(1)) : f.daily ? T('repeatYes') : m.repeat === false ? T('repeatNo') : T('repeatUnknown');
     const sess = [...m.sessions].reverse();
     return `
       <div class="row-between"><button class="link" data-act="back:lights">${T('back')}</button><button class="link" data-act="nav:edit:${l.id}">${T('edit')}</button></div>

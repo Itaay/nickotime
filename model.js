@@ -59,10 +59,37 @@ function greenDurations(s, C) {
   return out;
 }
 
+// Gaps between same-kind taps on the same day are whole numbers of cycles: find the cycle that explains
+// them best (a longer cycle matching is less likely to be chance; its multiples match only half the gaps).
+function cycleFromSingles(ss) {
+  const d = [];
+  for (const k of ['G', 'R']) {
+    const ts = ss.flatMap(s => s.events).filter(e => e.e === k).map(e => e.t).sort((a, b) => a - b);
+    for (let i = 0; i < ts.length; i++) for (let j = i + 1; j < ts.length && ts[j] - ts[i] < 4 * H; j++) if (ts[j] - ts[i] > 30e3) d.push((ts[j] - ts[i]) / 1000);
+  }
+  if (d.length < 3) return null;
+  let best = null, bs = -Infinity;
+  for (let c = 30; c <= 200; c++) {
+    const k = d.filter(x => { const r = x % c; return Math.min(r, c - r) <= 2; }).length;
+    const sc = k * Math.log(c / 4) - (d.length - k) * 3;
+    if (k >= 3 && k / d.length >= 0.75 && sc > bs) { bs = sc; best = c; }
+  }
+  return best;
+}
+// Red taps sit "green time" after green taps, modulo the cycle, even from different visits that day.
+function greenFromSingles(ss, C) {
+  const ev = ss.flatMap(s => s.events), out = [];
+  for (const r of ev) if (r.e === 'R') for (const g of ev) if (g.e === 'G' && Math.abs(r.t - g.t) < 4 * H) out.push(mod((r.t - g.t) / 1000, C));
+  const v = median(out);
+  return v != null && v > 3 && v < C - 3 ? v : null;
+}
+
 export function lightModel(light) {
   const ss = sessions(light.events || []);
-  const C = estimateCycle(ss.flatMap(cycleDiffs)), C0 = estimateCycle(ss.flatMap(cycleDiffs), true);
-  const Gd = median(ss.flatMap(s => greenDurations(s, estimateCycle(cycleDiffs(s)) || C)));
+  let C = estimateCycle(ss.flatMap(cycleDiffs)), C0 = estimateCycle(ss.flatMap(cycleDiffs), true);
+  if (!C) C = C0 = cycleFromSingles(ss); // nobody had time for two taps in a row: use gaps between single taps
+  let Gd = median(ss.flatMap(s => greenDurations(s, estimateCycle(cycleDiffs(s)) || C)));
+  if (Gd == null && C) Gd = greenFromSingles(ss, C);
   const sess = ss.map(s => {
     const sc = estimateCycle(cycleDiffs(s)) || C;
     const sg = median(greenDurations(s, sc)) ?? Gd;
@@ -170,21 +197,93 @@ function solve(pts, C0, fixC = null) {
 }
 
 function fitAt(m, t) {
-  const xq = todS(t), dc = dayClass(t), pts = [];
+  const xq = todS(t), dc = dayClass(t);
+  let pts = [];
   for (const o of m.obs) {
     const dt = Math.abs(t - o.t), sameDay = dt < 12 * H; // shortcut: "same day" = within 12 h
-    if (!sameDay && m.repeat === false) continue; // drifts between days: only today's taps say anything
     let w = o.w * 0.5 ** (dt / (21 * 24 * H)) * Math.exp(-0.5 * (todDist(t, o.t) / 90) ** 2);
     if (!sameDay && dayClass(o.t) !== dc) w *= 0.2;
     if (dt < LIVE) w *= 6;
     if (w < 1e-4) continue;
     let x = todS(o.t) - xq;
     x -= 86400 * Math.round(x / 86400); // relative to the time asked about, across midnight
-    pts.push({ x, w, live: dt < LIVE, sameDay, si: o.si, td: todDist(t, o.t) });
+    pts.push({ x, w, live: dt < LIVE, sameDay, si: o.si, td: todDist(t, o.t), d: Math.round(((o.t - t) / 1000 - x) / 86400) });
   }
   if (!pts.length) return null;
-  const C0 = m.C0 || m.C, live = pts.filter(p => p.live), hist = pts.filter(p => !p.live);
-  let f = solve(pts, C0), used = pts;
+  const C0 = m.C0 || m.C;
+  // A steady shift per day: a free-running controller (a day isn't a whole number of its cycles) or a
+  // drifting clock moves the phase by the same amount each day. Needs taps on 3+ days.
+  const D = pts.filter(p => !p.live); // past taps only: today's live taps have their own say below
+  const days = [...new Set(D.map(p => p.d))];
+  let drift = 0, ambiguous = false;
+  const hk = Math.floor(t / H), dc0 = m._drift ||= new Map();
+  if (days.length >= 3 && dc0.has(hk)) ({ drift, ambiguous } = dc0.get(hk));
+  else if (days.length >= 3) { // big shifts wrap around the cycle: find them by how well the days line up
+    const wmax = Math.max(...D.map(p => p.w)), Q = D.filter(p => p.w > wmax * 1e-3), W = sumOf(Q.map(p => p.w));
+    const coh = b => {
+      let re = 0, im = 0;
+      for (const p of Q) { const ang = 2 * Math.PI * (p.x - b * p.d) / C0; re += p.w * Math.cos(ang); im += p.w * Math.sin(ang); }
+      return Math.hypot(re, im) / W;
+    };
+    const r0 = coh(0), grid = [];
+    for (let b = -C0 / 2; b < C0 / 2; b += 0.5) grid.push([b, coh(b)]);
+    let rb = r0;
+    for (const [b, r] of grid) if (r > rb) { rb = r; drift = b; }
+    for (let b = drift - 0.5, e = drift + 0.5; b <= e; b += 0.05) { const r = coh(b); if (r > rb) { rb = r; drift = b; } }
+    if (!(rb > 0.8 && rb > r0 + 0.1)) drift = 0;
+    // evenly spaced days (e.g. every 5th) fit several shifts equally: then say so instead of guessing
+    else ambiguous = grid.some(([b, r], i) => { // another separate peak nearly as good (not the shoulder of this one)
+      const prev = grid[(i + grid.length - 1) % grid.length][1], next = grid[(i + 1) % grid.length][1];
+      return r >= prev && r >= next && Math.abs(mod(b - drift + C0 / 2, C0) - C0 / 2) > 2 && r > rb - 0.05;
+    });
+    dc0.set(hk, { drift, ambiguous });
+  }
+  if (drift) {
+    for (const p of D) p.x -= drift * p.d;
+  }
+  let f = D.length ? solve(D, C0) : null;
+  if (days.length >= 3) { // then refine shift and cycle together (x = a + n*C + shift*day); small shifts show up here
+    const big = drift !== 0, base = D.map(p => p.x), f0 = f;
+    // When visits creep through the day, "cycle slightly off" and "daily shift" look alike: keep the cycle
+    // near what single visits measured, and prefer a whole-second one when it fits about as well.
+    const refine = Cint => {
+      D.forEach((p, i) => { p.x = base[i]; });
+      let g = Cint ? solve(D, C0, Cint) : f0, tot = 0, sdB = Infinity;
+      const sdC = Cint ? 0.01 : f0.sdC;
+      for (let it = 0; it < 4; it++) {
+        const ws = g.ws, W = sumOf(ws), Neff = W * W / sumOf(ws.map(w => w * w));
+        const n = D.map(p => Math.round((p.x - g.a) / g.C)), r = D.map((p, i) => p.x - g.a - n[i] * g.C);
+        const nb = sumOf(n.map((k, i) => ws[i] * k)) / W, db = sumOf(D.map((p, i) => ws[i] * p.d)) / W;
+        let Snn = 0, Sdd = 0, Snd = 0, Snr = 0, Sdr = 0;
+        D.forEach((p, i) => { const N = n[i] - nb, D = p.d - db; Snn += ws[i] * N * N; Sdd += ws[i] * D * D; Snd += ws[i] * N * D; Snr += ws[i] * N * r[i]; Sdr += ws[i] * D * r[i]; });
+        if (Sdd < 1e-9) break;
+        const det = Snn * Sdd - Snd * Snd;
+        let dC = !Cint && det > 1e-9 * Snn * Sdd ? (Snr * Sdd - Sdr * Snd) / det : 0;
+        if (Math.abs(g.C + dC - C0) > 0.75) dC = 0;
+        const dB = dC ? (Sdr * Snn - Snr * Snd) / det : Sdr / Sdd;
+        sdB = g.sr / Math.sqrt((dC ? det / Snn : Sdd) * Neff / W);
+        tot += dB;
+        for (const p of D) p.x -= dB * p.d;
+        g = solve(D, C0, g.C + dC);
+        g.sdC = sdC;
+      }
+      return { g, tot, sdB, xs: D.map(p => p.x) };
+    };
+    const A = refine(null), B = refine(Math.round(A.g.C)), R = B.g.sr <= A.g.sr + 0.3 ? B : A;
+    // a small shift has to earn its place: clearly significant AND clearly better than no shift at all
+    if (big || (Math.abs(R.tot) > 3 * R.sdB && Math.abs(R.tot) > 0.3 && f0.sr > 1.5 && R.g.sr < 0.8 * f0.sr)) { drift += R.tot; D.forEach((p, i) => { p.x = R.xs[i]; }); f = R.g; }
+    else { D.forEach((p, i) => { p.x = base[i]; }); f = f0; } // no real shift: keep the plain fit
+  }
+  // repeats daily: confirmed by visit pairs, or 3+ days that line up within tap noise without any shift
+  const daily = m.repeat === true || (!drift && days.length >= 3 && f && f.sr <= 1.5);
+  f = drift ? Object.assign(solve(pts, C0, f.C), { sdC: f.sdC }) : solve(pts, C0); // now with today's taps too
+  if (!drift && m.repeat === false) { // no pattern across days: only today's taps say anything
+    pts = pts.filter(p => p.sameDay);
+    if (!pts.length) return null;
+    f = solve(pts, C0);
+  }
+  let used = pts;
+  const live = pts.filter(p => p.live), hist = pts.filter(p => !p.live);
   if (live.length && hist.length) {
     // taps from right now that disagree with history win (today's plan can differ); checked against history alone
     const h = solve(hist, C0);
@@ -194,16 +293,27 @@ function fitAt(m, t) {
   const k = Math.round(-f.a / f.C), wsum = sumOf(f.ws);
   let sd = Math.sqrt(f.sdA ** 2 + ((k - f.nb) * f.sdC) ** 2);
   const today = pts.some(p => p.sameDay), near = Math.min(...pts.map(p => p.td)); // minutes to the closest tap's clock time
-  if (!today) sd = Math.hypot(sd, m.repeat === true ? 0.7 : 2); // day-to-day drift
+  if (drift) { // the shift itself is estimated: its error grows with days away from the taps
+    const dd = days.map(Number), db = sumOf(dd) / dd.length, sdB = f.sr / Math.sqrt(Math.max(1, sumOf(dd.map(d => (d - db) ** 2))));
+    sd = Math.hypot(sd, db * sdB);
+  }
+  if (!today) {
+    // days since the closest tap: a shift nobody has measured yet may have built up since then
+    const away = Math.min(...pts.map(p => Math.abs(p.d)));
+    sd = Math.hypot(sd, drift ? 1 : daily ? 0.7 : 2, drift ? 0 : away * (daily ? 0.3 : 1));
+  }
+  if (ambiguous) sd = Math.max(sd, f.C / 4);
   let conf = sd <= 1.5 ? 'high' : sd <= 4 ? 'med' : 'low';
   if (conf === 'high' && !pts.some(p => p.sameDay && p.td <= 45)) conf = 'med'; // "sure" needs a visit today, near this time
   if (near > 120) conf = 'low'; // other timing plans may run at other times of day
+  // nothing from today, and neither a daily repeat nor a daily shift is established: other days can't vouch
+  if (!today && !drift && !daily) conf = 'low';
   // green time: from the visits that count most now
   const bySess = new Map();
   used.forEach((p, i) => bySess.set(p.si, (bySess.get(p.si) || 0) + f.ws[i]));
   let gw = 0, gs = 0;
   for (const [si, w] of bySess) { const g = m.sessions[si].Gd; if (g != null) { gw += w; gs += w * g; } }
-  return { tb: t, C: f.C, a: f.a, Gd: gw ? gs / gw : m.Gd, sd, conf, n: wsum, age: Math.min(...m.obs.map(o => Math.abs(t - o.t))) };
+  return { tb: t, C: f.C, a: f.a, Gd: gw ? gs / gw : m.Gd, sd, conf, n: wsum, drift, daily, age: Math.min(...m.obs.map(o => Math.abs(t - o.t))) };
 }
 
 const fits = new WeakMap(); // per model: fits by 2-minute bucket (weights barely move within one)
@@ -222,7 +332,7 @@ export function stateAt(m, t) {
   if (!f || f.Gd == null) return { known: false };
   const ph = mod((t - f.tb) / 1000 - f.a, f.C);
   const green = ph < f.Gd;
-  return { known: true, green, left: green ? f.Gd - ph : f.C - ph, total: green ? f.Gd : f.C - f.Gd, conf: f.conf, sd: f.sd, C: f.C, Gd: f.Gd, age: f.age };
+  return { known: true, green, left: green ? f.Gd - ph : f.C - ph, total: green ? f.Gd : f.C - f.Gd, conf: f.conf, sd: f.sd, C: f.C, Gd: f.Gd, age: f.age, drift: f.drift, daily: f.daily };
 }
 
 // Earliest time >= t at which one can start crossing with at least minLeft s of green.
@@ -270,15 +380,19 @@ export function pace(d, rest, t, models, { normal, min, max, step, ups, minLeft 
   const norm = run(normal);
   let rec = norm, mood = 'keep';
   if (!ups) { ups = []; for (let s = normal + step; s <= max + 1e-9; s += step) ups.push([s, 10e3]); }
-  if (norm.conf === 'high') for (const [s, worth] of ups) { // [speed, gain it must buy]
+  let gain = 0;
+  if (norm.conf === 'high') for (const [s, worth, maxD = Infinity] of ups) { // [speed, waiting it must save, only within m]
+    if (d > maxD) continue;
     const o = run(s, Math.max(minLeft, margin));
-    if (o.wait0 < 1000 && o.eta < norm.eta - worth) { rec = o; mood = 'hurry'; break; }
+    // count only waiting avoided: arriving sooner just because you went faster is no reason to rush
+    const saved = norm.eta - o.eta - (d / normal - d / s) * 1000;
+    if (o.wait0 < 1000 && saved > worth) { rec = o; mood = 'hurry'; gain = saved; break; }
   }
   if (mood === 'keep' && norm.wait0 > 1500 && d > 0) {
     const s = d / ((norm.cross + 1000 - t) / 1000);
     if (s >= min) { rec = run(s); mood = 'ease'; }
   }
-  return { rec, normal: norm, mood, gain: norm.eta - rec.eta };
+  return { rec, normal: norm, mood, gain };
 }
 
 export function routeLegs(route, byId) {

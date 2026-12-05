@@ -82,6 +82,7 @@ const S = {
   panThenPlus: ['מזיזים את המפה כך שהצלב על הנקודה ולוחצים +', 'Move the map so the cross is on the spot, then tap +'],
   notFound: ['לא נמצא', 'Not found'],
   repeatYes: ['✓ חוזר על עצמו בכל יום באותה שעה — התחזית טובה גם בלי סנכרון', '✓ Repeats daily at the same clock time — forecasts work without re-syncing'],
+  driftYes: ['✓ זז בכ־{0} ש׳ כל יום — האפליקציה מחשבת את זה', '✓ Shifts by about {0} s each day — the app accounts for it'],
   repeatNo: ['זז בין ימים — כשמגיעים, לוחצים "התחלף עכשיו" ברגע שהוא מתחלף', 'Drifts between days — when you get there, tap "just turned" the moment it changes'],
   repeatUnknown: ['מדידה ביום אחר תגלה אם הרמזור חוזר על עצמו כל יום', 'Measure on another day to learn whether it repeats daily'],
   measure: ['מדידה', 'Measure'],
